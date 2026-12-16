@@ -1,403 +1,611 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Parrot Cart
+// Copyright (c) 2026 Parrot Cart contributors
 //
-// ADAM: A Coleco ADAM on the cart: ADAM disks and cartridges play on a
-// ColecoVision with a USB keyboard.
+// ADAM: a Coleco ADAM on the cart. ADAM disks, data packs and cartridges
+// play on a ColecoVision, with a USB keyboard as the ADAM's.
 //
-// Made by tools/new-plugin.py, with USB game pads, a USB keyboard, the PSRAM
-// and the file the menu opens it with (.dsk .ddp .col .rom). It builds and
-// runs as it is, with each feature on the TV, working. YOUR CODE marks where
-// yours goes; take out what you don't want to show. docs/features.md has the
-// features, sdk/firmware/revc/sdk/README.md the SDK.
+// Core 0 (this file) runs the ADAM a TV frame at a time: adam.c is its Z80
+// side, adamnet.c its keyboard, drives and printer. Each frame's list
+// (lists.c) brings the console's video memory and sound chip to the
+// ADAM's: the console has the same video chip and sound chip as the ADAM.
 //
-// How a plugin runs. The cart has two cores:
-//
-//   core 1  is the cartridge: it answers every read the console makes,
-//           from a small Z80 program (the SDK's frame kernel) that runs one
-//           list of video and sound writes every TV frame and reports the
-//           controller. cvf_start() starts it; you never touch it again.
-//   core 0  is this file: one loop that never waits for long.
+// Memory: the ADAM's 64K and its ROMs in the RP2350's RAM; its 64K
+// expander, cartridges (up to 4 MB), disk images and data packs in the
+// PSRAM.
+// A disk the ADAM writes to is written back to its file on the card, a few
+// sectors a frame, the rest on the way back to the menu.
+
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 #include "pico/stdlib.h"
 
-#include "cvdiag.h"             // a crash becomes a note on the menu's bottom line
-#include "cvframes.h"           // the console: cvf_*
-#include "font8.h"              // the menu's 8x8 font, ASCII 32-95
-#include "gbkernel.h"           // made by the build: the frame kernel
-#include "handoff.h"            // made by the build: the ROM that parks the console between firmwares
-#include "cvinput.h"            // player 1: the console's controller and USB pad 1
-#include "cvusb.h"              // the USB port: pads and keyboard
-#include "cvpsram.h"            // the 8 MB PSRAM
-#include "cvsd.h"               // the card: cvsd_*, and fsro.h's files and folders
+#include "adam.h"
+#include "adamnet.h"
+#include "cvdiag.h"
+#include "cvframes.h"
+#include "cvplayers.h"
+#include "cvpsram.h"
+#include "cvsd.h"
+#include "cvusb.h"
+#include "gbkernel.h"
+#include "handoff.h"
+#include "keys.h"
+#include "lists.h"
+#include "page.h"
+#include "pcm.h"
+#include "roms.h"
+#include "speech.h"
+#include "swzip.h"
 
 #define NAME "ADAM"
-#define BY   "Parrot Cart"
 
-// ---- the screen: 24 rows of 28 characters -------------------------------------------------
-// Each thing shown has its row. say() fills a row; picture() shows the rows.
-// The font has capitals, digits and ! # & ' ( ) * + , - . / : ? _ (the rest
-// show as ?).
-enum {
-    ROW_TITLE = 1, ROW_BY = 2, ROW_STICK = 4, ROW_KEYPAD = 5, ROW_STICK2 = 6, ROW_USB = 8,
-    ROW_PAD = 10, ROW_KEY = 17, ROW_TYPED = 18, ROW_PSRAM = 19, ROW_FILE = 20,
-    ROW_FILE_SIZE = 21, ROW_RESET = 22,
-};
-#define ROWS 24
-#define COLS 28                 // (the TV cuts the edges: 2 characters each side are left off)
-static char text[ROWS][COLS + 1];
-// (this picture is in one color; these are the console's numbers for them)
-enum { C_BLACK = 1, C_LGREEN = 3, C_LRED = 9, C_LYELLOW = 11, C_GRAY = 14, C_WHITE = 15 };
+// ---- memory ---------------------------------------------------------------------------------
+static uint8_t ram[0x10000];
+static uint8_t os7[0x2000], wp[0x8000], eos[0x2000];
+static uint8_t al2[0x800];
 
-static void __attribute__((format(printf, 3, 4))) say(int row, uint8_t color, const char *fmt, ...) {
-    char s[64];
+// the PSRAM's 8 MB
+#include "layout.h"
+
+// ---- the console ----------------------------------------------------------------------------
+static uint8_t list[CVF_LIST_MAX];
+static size_t len;
+static bool pending;
+static uint32_t seen;
+static bool page_on;                // the plugin's page shows, not the ADAM
+static bool running;                // the ADAM runs (not stopped for the page)
+static uint32_t late;               // lists the console ran again: the ADAM wasn't ready in time
+static uint32_t worst_us;
+
+static void make_list(void) {
+    len = lists_make(list, running && !page_on);
+    pending = true;
+}
+
+// Each pass of a loop that waits (a load, the card): the console's lists
+// and the USB port keep going.
+static void service(void) {
+    cvf_task(time_us_32());
+    cvusb_task();
+    if (pending && cvf_publish(list, len)) pending = false;
+    if (!pending && cvf_frames() != seen && page_on) {
+        seen = cvf_frames();
+        make_list();
+    }
+}
+
+// ---- the page ---------------------------------------------------------------------------
+static int row;
+static void __attribute__((format(printf, 2, 3))) say(int hi, const char *fmt, ...) {
+    char s[80];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(s, sizeof s, fmt, ap);
     va_end(ap);
-    int i = 0;
-    for (; i < COLS && s[i]; i++) text[row][i] = s[i] >= 'a' && s[i] <= 'z' ? (char)(s[i] - 32) : s[i];   // the font is upper case
-    text[row][i] = 0;
-    (void)color;
+    page_text(&adam.vdp, row++, 0, s, hi);
 }
 
-static void leave_note(const char *s) {
-    cvf_note(s);                // the menu's bottom line when RESET takes the console back (32 characters at most)
+// the ADAM's video chip to the PSRAM, the page in its place
+static void page_show(void) {
+    if (page_on) return;
+    memcpy(PS(PS_SAVE), &adam.vdp, sizeof adam.vdp);
+    page_init(&adam.vdp);
+    page_on = true;
 }
 
-// ---- player 1 ---------------------------------------------------------------------------
-static cvin_t in;
-static unsigned presses;
-
-static void player_step(void) {
-    cvin_update(&in);
-    const uint8_t pressed = cvin_pressed(&in);
-    const int key = cvin_key(&in);
-    // YOUR CODE: player 1. in.held (CVIN_UP, CVIN_FIRE_L ...) and in.key
-    // (0-9, CVIN_STAR, CVIN_HASH, -1) are what is down now; pressed and key
-    // what went down since the last step.
-    if (pressed || key >= 0) {
-        presses++;
-        static char note[33];
-        snprintf(note, sizeof note, "ADAM: %u presses", presses);
-        leave_note(note);
-    }
-    const uint8_t h = in.held;
-    say(ROW_STICK, C_WHITE, "STICK %s%s%s%s FIRE %s%s", h & CVIN_UP ? "UP " : "", h & CVIN_DOWN ? "DOWN " : "",
-        h & CVIN_LEFT ? "LEFT " : "", h & CVIN_RIGHT ? "RIGHT " : "", h & CVIN_FIRE_L ? "L " : "", h & CVIN_FIRE_R ? "R" : "");
-    const char k = in.key < 0 ? '-' : in.key == CVIN_STAR ? '*' : in.key == CVIN_HASH ? '#' : (char)('0' + in.key);
-    say(ROW_KEYPAD, C_WHITE, "KEYPAD %c  PRESSES %u", k, presses);
+static void page_hide(void) {
+    if (!page_on) return;
+    memcpy(&adam.vdp, PS(PS_SAVE), sizeof adam.vdp);
+    memset(adam.vdp.dirty, 0xFF, sizeof adam.vdp.dirty);   // the console has the page: all of it again
+    adam.vdp.spr_stale = true;
+    page_on = false;
 }
 
-// ---- player 2: the console's controller 2 -----------------------------------------------
-// The kernel reads it too (parrotcart_frames(... CONTROLLER2) in CMakeLists.txt),
-// which costs 179 Z80 cycles at the start of each list.
-static void player2_step(uint8_t joy, uint8_t fire, uint8_t lines) {
-    // YOUR CODE: player 2. Low means pressed: joy bits 0-3 up, right, down,
-    // left; fire bit 0 the left button, bit 1 the right; the keypad as
-    // cvin_decode_key() reads it (0-9, CVIN_STAR, CVIN_HASH, -1).
-    const int key = cvin_decode_key(lines);
-    const char k = key < 0 ? '-' : key == CVIN_STAR ? '*' : key == CVIN_HASH ? '#' : (char)('0' + key);
-    say(ROW_STICK2, C_WHITE, "PLAYER 2 %s%s%s%s%s%sKEY %c", joy & 1 ? "" : "UP ", joy & 4 ? "" : "DN ",
-        joy & 8 ? "" : "LT ", joy & 2 ? "" : "RT ", fire & 1 ? "" : "L ", fire & 2 ? "" : "R ", k);
+// ---- the card -------------------------------------------------------------------------------
+static fs_t fs;
+
+typedef struct {
+    char name[FS_NAME];
+    uint32_t size;
+    uint32_t *lba;                  // in the PSRAM: the image's sectors on the card
+    uint32_t nsec;
+    bool in, writable;
+} image_t;
+static image_t disk[ADAMNET_DRIVES], tape, cart;
+
+static const char *ext_of(const char *name) {
+    const char *dot = strrchr(name, '.');
+    return dot ? dot : "";
 }
 
-// ---- the USB port -----------------------------------------------------------------------
-static void usb_step(void) {
-    const cvusb_mode_t mode = cvusb_mode();
-    say(ROW_USB, mode == CVUSB_HOST || mode == CVUSB_DEVICE ? C_WHITE : C_LYELLOW, "USB %s", cvusb_mode_name(mode));
-}
+static bool ext_is(const char *name, const char *ext) { return !strcasecmp(ext_of(name), ext); }
 
-// ---- USB game pads ----------------------------------------------------------------------
-// Buttons by where they are: S the bottom face button (B on a Nintendo pad),
-// E the right one, W the left, N the top.
-static const char *const BUTTON[GP_BUTTONS] = {"UP", "DN", "LT", "RT", "S", "E", "W", "N", "L", "R",
-                                               "ZL", "ZR", "-", "+", "HOME", "CAP", "L3", "R3"};
-
-static void pads_step(void) {
-    for (int n = 0; n < CVUSB_PAD_MAX; n++) {
-        const int row = ROW_PAD + 3 * n;
-        const char *kind = cvusb_pad_kind(n);
-        gamepad_t p;
-        if (!cvusb_pad(n, &p)) {
-            say(row, C_GRAY, "PAD %d %s", n + 1, kind ? "STARTING" : "-");
-            say(row + 1, C_GRAY, "%s", "");
-            say(row + 2, C_GRAY, "%s", "");
-            continue;
+// The file fs_open() opened into dst, size bytes, and its sectors' places
+// on the card into lba (NULL: not kept), with a bar on row bar_row
+static bool read_file(uint8_t *dst, uint32_t size, uint32_t *lba, int bar_row) {
+    static uint8_t sec[512];
+    const uint32_t n = (size + 511) / 512;
+    for (uint32_t k = 0; k < n; k++) {
+        const uint32_t at = fs_lba(&fs, k);
+        if (!at || !cvsd_read(at, sec)) return false;
+        if (lba) lba[k] = at;
+        const uint32_t m = size - k * 512 < 512 ? size - k * 512 : 512;
+        memcpy(dst + k * 512, sec, m);
+        if ((k & 31) == 0 || k == n - 1) {
+            char bar[31];
+            const int w = (int)((k + 1) * 30 / n);
+            memset(bar, '#', (size_t)w);
+            memset(bar + w, '.', (size_t)(30 - w));
+            bar[30] = 0;
+            page_text(&adam.vdp, bar_row, 2, bar, 0);
+            service();
         }
-        // YOUR CODE: pad n. p.buttons: the GP_* held (gamepad.h); p.lx, p.ly,
-        // p.rx, p.ry: the sticks, -2048..2047, y up. Pad 1 is player 1 too.
-        char b[64] = "";
-        size_t at = 0;
-        for (int i = 0; i < GP_BUTTONS; i++)
-            if (p.buttons & 1u << i) at += (size_t)snprintf(b + at, sizeof b - at, "%s ", BUTTON[i]);
-        say(row, C_WHITE, "PAD %d %s", n + 1, kind ? kind : "");
-        say(row + 1, C_WHITE, "  %s", at ? b : "-");
-        say(row + 2, C_WHITE, "  L%+5d%+5d R%+5d%+5d", p.lx, p.ly, p.rx, p.ry);
+    }
+    return true;
+}
+
+// ---- the ROMs -------------------------------------------------------------------------------
+static const char *bios_problem;
+
+static bool load_bios(void) {
+    fs_file_t f;
+    const char *path = cvsd_need(0, &f);
+    if (!path) {
+        path = "/BIOS/adam.zip";
+        if (fs_find(&fs, path, &f) != FS_OK) {
+            bios_problem = "No /BIOS/adam.zip";
+            return false;
+        }
+    }
+    if (f.size > ZIP_MAX || fs_open(&fs, &f) != FS_OK) {
+        bios_problem = "adam.zip won't open";
+        return false;
+    }
+    row = 4;
+    say(0, "  Reading adam.zip");
+    if (!read_file(PS(PS_ZIP), (uint32_t)f.size, NULL, 5)) {
+        bios_problem = "adam.zip won't read";
+        return false;
+    }
+    const unsigned got = adam_roms_from_zip(PS(PS_ZIP), (uint32_t)f.size, os7, wp, eos, PS(PS_SCRATCH));
+    if (got != ADAM_ROM_ALL) {
+        static char why[64];
+        snprintf(why, sizeof why, "adam.zip has no %s", adam_roms_missing(got));
+        bios_problem = why;
+        cvsd_need_bad(0);
+        return false;
+    }
+    return true;
+}
+
+// The speech card's chip ROM, if the card has it: /BIOS/sp0256-al2.bin
+static bool load_al2(void) {
+    fs_file_t f;
+    if (fs_find(&fs, "/BIOS/sp0256-al2.bin", &f) != FS_OK || f.size != sizeof al2 || fs_open(&fs, &f) != FS_OK)
+        return false;
+    if (!cvsd_read(fs_lba(&fs, 0), al2) || !cvsd_read(fs_lba(&fs, 1), al2 + 512) ||
+        !cvsd_read(fs_lba(&fs, 2), al2 + 1024) || !cvsd_read(fs_lba(&fs, 3), al2 + 1536))
+        return false;
+    return adam_al2_ok(al2);
+}
+
+// ---- the files ------------------------------------------------------------------------------
+enum { IM_DISK1, IM_DISK2, IM_TAPE, IM_CART };
+
+static image_t *image(int d) { return d == IM_CART ? &cart : d == IM_TAPE ? &tape : &disk[d]; }
+
+static uint8_t *image_mem(int d) {
+    return PS(d == IM_CART ? PS_CART : d == IM_TAPE ? PS_TAPE : d == IM_DISK2 ? PS_DISK1 : PS_DISK0);
+}
+
+static bool load_image(int d, const fs_file_t *f, const char *name) {
+    image_t *im = image(d);
+    const uint32_t max = d == IM_CART ? CART_MAX : d == IM_TAPE ? TAPE_MAX : DISK_MAX;
+    uint8_t *dst = image_mem(d);
+    if (f->size == 0 || f->size > max || fs_open(&fs, f) != FS_OK) return false;
+    im->size = (uint32_t)f->size;
+    im->nsec = (im->size + 511) / 512;
+    im->lba = d == IM_CART ? NULL : (uint32_t *)PS(PS_LBA + (uint32_t)d * 0x4000u);
+    row = 6;
+    say(0, "  Reading %.30s", name);
+    if (!read_file(dst, im->size, im->lba, 7)) return false;
+    snprintf(im->name, sizeof im->name, "%s", name);
+    im->in = true;
+    im->writable = d != IM_CART && !(f->attr & 1);      // not read-only on the card
+    if (d <= IM_DISK2) adamnet_disk_insert(d, dst, im->size, im->writable);
+    else if (d == IM_TAPE) adamnet_tape_insert(dst, im->size, im->writable);
+    else adam_cart_set(dst, im->size);
+    return true;
+}
+
+// A ColecoVision game (55 AA or AA 55 at its start; a MegaCart's in its
+// last bank) starts with the cartridge reset; others with the computer's.
+static bool cart_is_game(void) {
+    if (!cart.in) return false;
+    const uint8_t *c = PS(PS_CART);
+    if (cart.size > 0x8000) c += ((cart.size + 0x3FFF) & ~0x3FFFu) - 0x4000;
+    return (c[0] == 0x55 && c[1] == 0xAA) || (c[0] == 0xAA && c[1] == 0x55);
+}
+
+// The image's changed sectors back to the card: `most` of them (a frame's)
+static void flush_image(int d, int most) {
+    image_t *im = image(d);
+    if (d == IM_CART || !im->in || !im->writable) return;
+    static uint32_t from[3];
+    static uint8_t sec[512];
+    const uint8_t *src = image_mem(d);
+    for (int s; most-- > 0 && (s = adamnet_dirty_next(d, &from[d])) >= 0;) {
+        if ((uint32_t)s >= im->nsec) continue;
+        const uint32_t m = im->size - (uint32_t)s * 512 < 512 ? im->size - (uint32_t)s * 512 : 512;
+        memset(sec, 0, sizeof sec);
+        memcpy(sec, src + (uint32_t)s * 512, m);
+        if (!cvsd_write(im->lba[s], sec)) adamnet_stats.errors++;
     }
 }
 
-// ---- the keyboard -----------------------------------------------------------------------
-#define TYPED (COLS - 6)
-static char typed[TYPED + 1];
-static bool any_key;
+static void flush_all(void) {
+    for (int d = IM_DISK1; d <= IM_TAPE; d++)
+        while (adamnet_dirty_count(d) && image(d)->in && image(d)->writable) {
+            flush_image(d, 8);
+            service();
+        }
+}
 
-// Each key as it goes down and up: k->usage is its USB code (0x04 is A,
-// 0x28 Enter: HID's usage table), k->ascii its character on a US keyboard
-// (0 for none, as the arrows), k->mods the modifiers held (CVKEY_SHIFT,
-// CVKEY_CTRL, CVKEY_ALT, CVKEY_GUI).
-static void key_in(const cvkey_t *k) {
-    any_key = true;
-    say(ROW_KEY, C_WHITE, "KEY %02X %c %s %s%s%s%s", k->usage, k->ascii > 32 && k->ascii < 127 ? k->ascii : ' ',
-        k->down ? "DOWN" : "UP", k->mods & CVKEY_SHIFT ? "SHIFT " : "", k->mods & CVKEY_CTRL ? "CTRL " : "",
-        k->mods & CVKEY_ALT ? "ALT " : "", k->mods & CVKEY_GUI ? "GUI" : "");
-    // YOUR CODE: a key
+// on the way back to the menu: the rest of the writes
+static void on_exit_save(void) {
+    for (int d = IM_DISK1; d <= IM_TAPE; d++) flush_image(d, 1 << 30);
+}
+
+// ---- the plugin's menu ----------------------------------------------------------------------
+#define LIST_MAX 256
+typedef struct {
+    fs_file_t f;
+    char lname[FS_NAME];
+} entry_t;
+static entry_t *files;              // in the PSRAM
+static int nfiles;
+static char folder[256] = "/ADAM";
+
+// The folder's files with one of the extensions (exts: ".dsk", ".col.rom"), by name
+static void list_folder(const char *exts) {
+    files = (entry_t *)PS(PS_LIST);
+    nfiles = 0;
+    static fs_dir_t dir;
+    if (fs_dir_open_path(&fs, &dir, folder) != FS_OK) return;
+    fs_file_t e;
+    while (nfiles < LIST_MAX && fs_dir_next(&fs, &dir, &e) == 1) {
+        if (e.is_dir || dir.lname[0] == '.') continue;
+        const char *x = ext_of(dir.lname);
+        bool want = false;
+        for (const char *p = exts; *p && !want; p += 4) {
+            const char one[5] = {p[0], p[1], p[2], p[3], 0};
+            want = !strcasecmp(x, one);
+        }
+        if (!want) continue;
+        entry_t *n = &files[nfiles++];
+        n->f = e;
+        snprintf(n->lname, sizeof n->lname, "%.63s", dir.lname);
+    }
+    static entry_t t;
+    for (int i = 1; i < nfiles; i++)
+        for (int j = i; j > 0 && strcasecmp(files[j - 1].lname, files[j].lname) > 0; j--) {
+            t = files[j];
+            files[j] = files[j - 1];
+            files[j - 1] = t;
+        }
+}
+
+enum { M_DRIVE1, M_DRIVE2, M_TAPE, M_CART, M_RESET, M_GAME_RESET, M_TIMING, M_KEYS, M_BACK, M_ITEMS };
+static int menu_at, pick_at, pick_top, pick_for = -1;
+static bool keys_on;
+
+static const char *const keys_text[] = {
+    "The ADAM's keys on a PC's",
+    "",
+    "F1-F6      SmartKeys I-VI",
+    "F7         WILD CARD",
+    "F8         UNDO",
+    "F9         HOME",
+    "Insert     MOVE/COPY",
+    "Home       STORE/GET",
+    "Page Up    CLEAR",
+    "Delete     INSERT",
+    "End        PRINT",
+    "Page Down  DELETE",
+    "Esc        ESCAPE/WP",
+    "Caps Lock  LOCK (letters)",
+    "Two arrows: a diagonal",
+    "F10        this menu",
+    "",
+    "Pad: top *, left #,",
+    "     L R ZL ZR 1-4",
+    "Fires and * 2 s: cart's menu",
+    "",
+    "Any key: back",
+};
+
+static void draw_menu(void) {
+    page_clear(&adam.vdp);
+    row = 1;
+    if (keys_on) {
+        for (size_t i = 0; i < sizeof keys_text / sizeof *keys_text; i++) say(0, " %s", keys_text[i]);
+        return;
+    }
+    if (pick_for >= 0) {
+        say(0, " %s", pick_for == M_CART ? "Pick a cartridge" : pick_for == M_TAPE ? "Pick a data pack" : "Pick a disk");
+        say(0, " in %.34s", folder);
+        row++;
+        const int rows = PAGE_ROWS - 6;
+        if (pick_at < pick_top) pick_top = pick_at;
+        if (pick_at >= pick_top + rows) pick_top = pick_at - rows + 1;
+        for (int i = pick_top; i < pick_top + rows && i <= nfiles; i++)
+            say(i == pick_at, " %.37s", i == 0 ? "(none)" : files[i - 1].lname);
+        row = PAGE_ROWS - 1;
+        say(0, " Arrows, Return. Esc: back");
+        return;
+    }
+    say(0, " ADAM");
+    row++;
+    say(menu_at == M_DRIVE1, " Drive 1:    %.25s", disk[0].in ? disk[0].name : "-");
+    say(menu_at == M_DRIVE2, " Drive 2:    %.25s", disk[1].in ? disk[1].name : "-");
+    say(menu_at == M_TAPE, " Data pack:  %.25s", tape.in ? tape.name : "-");
+    say(menu_at == M_CART, " Cartridge:  %.25s", cart.in ? cart.name : "-");
+    say(menu_at == M_RESET, " Computer reset");
+    say(menu_at == M_GAME_RESET, " Cartridge reset");
+    say(menu_at == M_TIMING, " Timing:     %s", adam.m1_wait ? "a real ADAM's" : "MAME's");
+    say(menu_at == M_KEYS, " Keys");
+    say(menu_at == M_BACK, " Back to the ADAM");
+    row = PAGE_ROWS - 4;
+    say(0, " Disk writes go to the card.");
+    say(0, " Speech card: %s", speech_card() ? "in" : "no /BIOS/sp0256-al2.bin");
+    row = PAGE_ROWS - 1;
+    say(0, " Arrows, Return. F10: back");
+}
+
+static void restart(bool game) {
+    flush_all();
+    adam_reset(game);
+    lists_reset_sound();
+    speech_reset();
+    keys_reset();
+}
+
+static void menu_open(void) {
+    running = false;
+    page_show();
+    menu_at = M_BACK;
+    pick_for = -1;
+    keys_on = false;
+    draw_menu();
+}
+
+static void menu_close(void) {
+    page_hide();
+    running = true;
+    keys_reset();
+}
+
+// item it's file picked: 0 none, else files[i - 1]
+static void picked(int it, int i) {
+    const int d = it == M_DRIVE1 ? IM_DISK1 : it == M_DRIVE2 ? IM_DISK2 : it == M_TAPE ? IM_TAPE : IM_CART;
+    image_t *im = image(d);
+    flush_all();
+    im->in = false;
+    if (d <= IM_DISK2) adamnet_disk_eject(d);
+    else if (d == IM_TAPE) adamnet_tape_eject();
+    else adam_cart_set(NULL, 0);
+    if (i > 0) {
+        page_clear(&adam.vdp);
+        if (!load_image(d, &files[i - 1].f, files[i - 1].lname)) {
+            im->in = false;
+            if (d == IM_CART) adam_cart_set(NULL, 0);
+        }
+    }
+    if (d == IM_CART) {                             // a cartridge goes in with the power off
+        restart(cart_is_game());
+        menu_close();
+    }
+}
+
+static void menu_key(const cvkey_t *k) {
     if (!k->down) return;
-    size_t n = strlen(typed);
-    if (k->ascii == '\b') {
-        if (n) typed[n - 1] = 0;
-    } else if (k->ascii == '\r') {
-        typed[0] = 0;
-    } else if (k->ascii >= 32 && k->ascii < 127) {
-        if (n == TYPED) memmove(typed, typed + 1, n--);     // the oldest goes
-        typed[n] = k->ascii;
-        typed[n + 1] = 0;
-    }
-    say(ROW_TYPED, C_LGREEN, "TYPED %s", typed);
-}
-
-static void keyboard_step(void) {
-    if (any_key) return;
-    cvusb_status_t s;
-    cvusb_status(&s);
-    say(ROW_KEY, C_GRAY, s.keyboards ? "KEYBOARD: TYPE SOMETHING" : "KEYBOARD -");
-}
-
-// ---- the PSRAM --------------------------------------------------------------------------
-// 8 MB, the plugin's once cvpsram_init() says so: CVPSRAM_CACHED is a
-// uint8_t pointer to all of it (cvpsram.h). Here a word in each megabyte is
-// written and read back, once, at the start.
-static void psram_start(void) {
-    if (!cvpsram_init()) {
-        say(ROW_PSRAM, C_LRED, "PSRAM: NONE");
+    if (keys_on) {
+        keys_on = false;
+        draw_menu();
         return;
     }
-    volatile uint32_t *w = CVPSRAM_UNCACHED;
-    for (uint32_t mb = 0; mb < 8; mb++) w[mb << 18] = 0xC0DE0000u | mb;
-    int good = 0;
-    for (uint32_t mb = 0; mb < 8; mb++) good += w[mb << 18] == (0xC0DE0000u | mb);
-    say(ROW_PSRAM, good == 8 ? C_WHITE : C_LRED, "PSRAM: %d MB OF 8 RIGHT", good);
-    // YOUR CODE: CVPSRAM_CACHED[0] to [CVPSRAM_SIZE - 1] are yours
-}
-
-// ---- the file it was opened with --------------------------------------------------------
-// Pressing A on one of its files (.dsk .ddp .col .rom) in the card's folders starts
-// the plugin with that file: the menu puts its path, and where it is on the
-// card, in the launch block (cvlaunch.h). Started from the Plugins page,
-// the block has no path. Open the file with cvsd_open_launched(), not by
-// its path, because a character outside ASCII is ? in the path.
-static fs_t open_fs;            // (static: the file system's structures are big)
-static fs_file_t open_f;
-static uint8_t open_sector[512];
-
-// Once, at the start: the card's start takes a second or so, with the
-// screen standing still.
-static void open_start(void) {
-    const cvl_t *b = cvf_launch();                      // the launch block, or NULL
-    if (!b || !b->path[0]) {
-        say(ROW_FILE, C_GRAY, "FILE -");
-        say(ROW_FILE_SIZE, C_GRAY, "  PICK ONE IN THE MENU");
+    const uint8_t u = k->usage;
+    const bool up = u == 0x52, down = u == 0x51, enter = u == 0x28 || u == 0x58, esc = u == 0x29, f10 = u == 0x43;
+    if (pick_for >= 0) {
+        if (up && pick_at > 0) pick_at--;
+        if (down && pick_at < nfiles) pick_at++;
+        if (esc) pick_for = -1;
+        if (enter) {
+            const int it = pick_for;
+            pick_for = -1;
+            picked(it, pick_at);
+            if (!running) draw_menu();
+            return;
+        }
+        draw_menu();
         return;
     }
-    const char *slash = strrchr(b->path, '/');
-    const char *name = slash ? slash + 1 : b->path;
-    say(ROW_FILE, C_WHITE, "FILE %s", name);
-    static char note[33];
-    const int r = cvsd_open_launched(&open_fs, b, false, &open_f);    // false: it won't be written to
-    if (r != FS_OK) {
-        say(ROW_FILE_SIZE, C_LRED, "  %s", r == FS_EIO ? "THE CARD DIDN'T START" : "IT WON'T OPEN");
-        snprintf(note, sizeof note, "Can't open %.21s", name);
-        leave_note(note);
+    if (up && menu_at > 0) menu_at--;
+    if (down && menu_at < M_ITEMS - 1) menu_at++;
+    if (f10 || esc) {
+        menu_close();
         return;
     }
-    // YOUR CODE: read the file. Sector k of it, 512 bytes, is at
-    // fs_lba(&open_fs, k) on the card (0 past its end). Here the first one
-    // is read. For a big file, read a few sectors a pass from the loop, so
-    // the loop keeps turning (the kit's examples/open-file).
-    const bool read = open_f.size == 0 || cvsd_read(fs_lba(&open_fs, 0), open_sector);
-    say(ROW_FILE_SIZE, read ? C_WHITE : C_LRED, "  %lu BYTES%s", (unsigned long)open_f.size, read ? "" : ", A READ FAILED");
-    snprintf(note, sizeof note, "Opened %.25s", name);
-    leave_note(note);
-}
-
-// ---- the step: every TV frame -----------------------------------------------------------
-static void step(void) {
-    player_step();
-    usb_step();
-    pads_step();
-    keyboard_step();
-    // YOUR CODE: your plugin's step
-}
-
-// ---- the picture ------------------------------------------------------------------------
-// The frame kernel sets up Graphics II: 768 names at $1800 say which tile
-// is at each 8x8 place, and each third of the screen has its own 256 tiles:
-// patterns at $0000, colors at $2000, 8 bytes a tile. Here tiles 32-95 are
-// the font, in each third, and a place's name is its character.
-//
-// want[] is the video memory the plugin wants and shown[] what the console
-// will hold once the lists sent so far have run. Each frame's list carries
-// as many of the bytes that differ as fit in its time (the kit's examples/frames).
-#define NAMES    0x1800
-#define SPRITES  0x1B00         // (the sprites' tables, to $1FFF: not written)
-#define COLORS   0x2000
-#define VRAM_END 0x3800
-static uint8_t want[VRAM_END], shown[VRAM_END];
-
-static void picture_start(void) {
-    for (int third = 0; third < 3; third++)
-        for (int ch = 32; ch < 96; ch++)
-            for (int r = 0; r < 8; r++) {
-                const int i = third * 0x800 + ch * 8 + r;
-                want[i] = font8[ch - 32][r];
-                want[COLORS + i] = 0xF0 | C_BLACK;      // white on black
-                shown[i] = (uint8_t)~want[i];           // what the console has there isn't known: send it
-                shown[COLORS + i] = (uint8_t)~want[COLORS + i];
-            }
-    memset(shown + NAMES, 0xFF, 768);
-}
-
-// The whole picture, every frame
-static void picture(void) {
-    // YOUR CODE: your picture. This one is the rows of text.
-    for (int r = 0; r < ROWS; r++) {
-        const int n = (int)strlen(text[r]);
-        for (int col = 0; col < 32; col++) {
-            const int i = col - 2;                      // two places each side: the TV cuts the edges
-            const char ch = i >= 0 && i < n ? text[r][i] : ' ';
-            want[NAMES + 32 * r + col] = (uint8_t)(ch >= 32 && ch < 96 ? ch : '?');
+    if (enter) {
+        switch (menu_at) {
+        case M_DRIVE1:
+        case M_DRIVE2: list_folder(".dsk"); break;
+        case M_TAPE: list_folder(".ddp"); break;
+        case M_CART: list_folder(".col.rom"); break;
+        case M_RESET: restart(false); menu_close(); return;
+        case M_GAME_RESET: restart(true); menu_close(); return;
+        case M_KEYS: keys_on = true; break;
+        case M_TIMING: adam.m1_wait ^= 1; break;
+        default: menu_close(); return;
         }
+        if (menu_at <= M_CART) {
+            pick_for = menu_at;
+            pick_at = pick_top = 0;
+        }
+    }
+    draw_menu();
+}
+
+// ---- the controllers --------------------------------------------------------------------
+static cvplayers_t players;
+static bool pad_home;                           // a pad's Home: the menu
+
+// the keypad's code (as the console reads its 4 lines) for a USB pad's other buttons
+static uint8_t pad_key(uint32_t b) {
+    if (b & GP_NORTH) return 0x9;               // *
+    if (b & GP_WEST) return 0x6;                // #
+    if (b & GP_L) return 0xD;                   // 1
+    if (b & GP_R) return 0x7;                   // 2
+    if (b & GP_ZL) return 0xC;                  // 3
+    if (b & GP_ZR) return 0x2;                  // 4
+    return 0xF;
+}
+
+static void controllers(void) {
+    uint8_t joy[2], fire[2], key[2];
+    cvf_input(&joy[0], &fire[0], &key[0]);
+    cvf_input2(&joy[1], &fire[1], &key[1]);
+    for (int n = 0; n < CVUSB_PAD_MAX; n++) {
+        gamepad_t g;
+        if (!cvusb_pad(n, &g)) continue;
+        const int who = cvplayers_pad(&players, n, &g);
+        const uint32_t d = cvusb_pad_dirs(&g);
+        joy[who] &= (uint8_t)~((d & GP_UP ? 1 : 0) | (d & GP_RIGHT ? 2 : 0) | (d & GP_DOWN ? 4 : 0) | (d & GP_LEFT ? 8 : 0));
+        if (g.buttons & GP_SOUTH) fire[who] &= (uint8_t)~1;
+        if (g.buttons & GP_EAST) fire[who] &= (uint8_t)~2;
+        if ((key[who] & 15) == 15) key[who] = pad_key(g.buttons);
+        if (g.buttons & GP_HOME) pad_home = true;
+    }
+    for (int n = 0; n < 2; n++) {
+        adam.joy[n] = (uint8_t)(0xB0 | (joy[n] & 15) | (fire[n] & 1) << 6);
+        adam.kpad[n] = (uint8_t)(0xB0 | (key[n] & 15) | (fire[n] & 2) << 5);
     }
 }
 
-// What each command costs in Z80 cycles (gbkernel.asm's header)
-#define FRAME_T     (262 * 228)
-#define BLANK_T     (70 * 228)
-#define BLANK_LIMIT (BLANK_T - 2000)    // the first part must end inside the blank...
-#define LIST_LIMIT  (FRAME_T - 4000)    // ...and the list well inside the frame
-#define RUN_T       106
-#define PSG_T(n)    (75 + 52 * (n))     // with the ~29 T the sound chip holds the Z80 for at each byte
-#define END_T       54
-static uint8_t list[CVF_LIST_MAX];
-static size_t len;
-static uint32_t cost, cursor;
-
-// The bytes of want[] that differ from shown[], as runs, until `limit`
-// cycles are used up at per_byte cycles a byte. Everything in a list must
-// be safe to run twice: with nothing new, the console runs the last again.
-static void diff(uint32_t limit, uint32_t per_byte) {
-    for (uint32_t scanned = 0; scanned < VRAM_END;) {
-        if (cursor == SPRITES) cursor = COLORS;
-        const uint32_t i = cursor, end = i < NAMES ? NAMES : i < SPRITES ? SPRITES : VRAM_END;
-        if (want[i] == shown[i]) {
-            cursor = (cursor + 1) % VRAM_END;
-            scanned++;
-            continue;
-        }
-        if (cost + RUN_T + per_byte > limit) return;
-        // a run from here: up to 255 bytes, to the table's end, while the
-        // time lasts, stopping at 4 bytes in a row that are right already
-        uint32_t n = 0, same = 0;
-        while (n < 255 && i + n < end && cost + RUN_T + per_byte * (n + 1) <= limit) {
-            same = want[i + n] == shown[i + n] ? same + 1 : 0;
-            if (same == 4) break;
-            n++;
-        }
-        n -= same == 4 ? 3 : same;                      // not the right ones at its end
-        list[len++] = 1;
-        list[len++] = (uint8_t)i;
-        list[len++] = (uint8_t)(i >> 8 | 0x40);
-        list[len++] = (uint8_t)n;
-        memcpy(list + len, want + i, n);
-        memcpy(shown + i, want + i, n);                 // it will be so, once this list has run
-        len += n;
-        cost += RUN_T + per_byte * n;
-        cursor = (i + n) % VRAM_END;
-        scanned += n;
-    }
+// ---- the note -------------------------------------------------------------------------------
+static void note(void) {
+    static char s[33];
+    snprintf(s, sizeof s, "ADAM %lu late %lu.%lums", (unsigned long)late, (unsigned long)(worst_us / 1000),
+             (unsigned long)(worst_us / 100 % 10));
+    cvf_note(s);
 }
 
-// ---- the sound ----------------------------------------------------------------------------
-// The sound chip's ten bytes: tone low, tone high and volume for voices 0
-// to 2, then the noise's volume (a volume's low 4 bits: 0 loudest, 15 off).
-// Every list carries all of them, changed or not. Now and then the console
-// reads a byte from the cart wrong, and a register written only once would
-// keep the wrong value, a drone, until RESET.
-static uint8_t psg[10] = {0x80, 0x00, 0x9F, 0xA0, 0x00, 0xBF, 0xC0, 0x00, 0xDF, 0xFF};   // all off
-
-static void sound(void) {
-    // YOUR CODE: your sound, into psg[]. Make it about as loud as an
-    // ordinary ColecoVision cartridge (docs/testing.md, "How loud").
-    list[len++] = 2;
-    list[len++] = sizeof psg;
-    memcpy(list + len, psg, sizeof psg);
-    len += sizeof psg;
-    cost += PSG_T(sizeof psg);
-}
-
-// ---- the start, and the loop ------------------------------------------------------------
-static void rows_start(void) {
-    say(ROW_TITLE, C_LYELLOW, "%s", NAME);
-    say(ROW_BY, C_GRAY, "BY %s", BY);
-    say(ROW_RESET, C_GRAY, "RESET: BACK TO THE MENU");
+// ---- the start ------------------------------------------------------------------------------
+static void __attribute__((noreturn)) fail(const char *why, const char *more) {
+    page_clear(&adam.vdp);
+    row = 2;
+    say(0, " ADAM");
+    row = 5;
+    say(0, " %s", why);
+    if (more) say(0, " %.38s", more);
+    row = PAGE_ROWS - 2;
+    say(0, " RESET: back to the menu");
+    cvf_note(why);
+    for (;;) service();
 }
 
 int main(void) {
-    // First thing: the console is parked, waiting for a cartridge to appear.
     static const cvf_config_t cfg = {gbkernel_bin, GBKERNEL_BIN_LEN, handoff_bin, HANDOFF_BIN_LEN};
     cvf_start(&cfg);
     cvd_start();
-    picture_start();
-    cvin_init(&in);
-    leave_note(NAME);
-    rows_start();
-    psram_start();
-    open_start();
-    cvusb_start();              // after the kernel's start: a host, for what is plugged into the hub
+    cvf_note(NAME);
+    lists_init();
+    page_init(&adam.vdp);
+    page_on = true;
+    row = 2;
+    say(0, " ADAM");
+    cvusb_start();
+    if (!cvpsram_init()) fail("The PSRAM doesn't answer", NULL);
 
-    // YOUR CODE: set up your plugin here
+    // the card, and the file the menu started the plugin with
+    const cvl_t *b = cvf_launch();
+    const bool launched = b && b->path[0];
+    fs_file_t lf;
+    bool card = false;
+    if (launched) {
+        card = cvsd_open_launched(&fs, b, true, &lf) == FS_OK;
+        snprintf(folder, sizeof folder, "%s", b->path);
+        char *slash = strrchr(folder, '/');
+        if (slash && slash != folder) *slash = 0;
+        else snprintf(folder, sizeof folder, "/");
+    } else if (cvsd_init() && fs_mount(&fs, cvsd_read) == FS_OK) {
+        fs_set_writer(&fs, cvsd_write);
+        card = true;
+    }
+    if (!card) fail("The card won't read", NULL);
+    if (!load_bios()) fail(bios_problem, "MAME's adam.zip goes in /BIOS");
+    speech_init(load_al2() ? al2 : NULL);
 
-    bool pending = false;       // a list is made and not taken yet
-    uint32_t seen = 0;
+    adam.ram = ram;
+    adam.xram = PS(PS_XRAM);
+    adam.os7 = os7;
+    adam.wp = wp;
+    adam.eos = eos;
+    adam.sgm = true;                // the Super Game Module's AY: a game that doesn't use it doesn't hear it
+    adam.ctrl[0] = adam.ctrl[1] = true;
+    adamnet_init();
+
+    if (launched) {
+        const char *slash = strrchr(b->path, '/');
+        const char *name = slash ? slash + 1 : b->path;
+        page_clear(&adam.vdp);
+        cvsd_launched_file(b, &lf);
+        const int d = ext_is(name, ".dsk") ? IM_DISK1 : ext_is(name, ".ddp") ? IM_TAPE : IM_CART;
+        if (!load_image(d, &lf, name)) fail("This file won't load:", name);
+    }
+    cvf_on_exit(on_exit_save);
+
+    adam_init();
+    if (cart_is_game()) adam_reset(true);
+    running = true;
+    page_hide();
+
     for (;;) {
-        const uint32_t t = time_us_32();
-        // Every pass: is the console still on, has RESET been pressed? On
-        // RESET this doesn't return: the cart goes back to the menu.
-        cvf_task(t);
-        cvusb_task();           // every pass: the USB port's work (it never waits)
+        cvf_task(time_us_32());
+        cvusb_task();
         cvkey_t k;
-        while (cvusb_key(&k)) key_in(&k);
-        // Never drop a list: shown[] already counts on it. Offer it until it is taken.
+        while (cvusb_key(&k)) {
+            if (!running) menu_key(&k);
+            else if (keys_event(&k) == KEYS_MENU) menu_open();
+        }
         if (pending && cvf_publish(list, len)) pending = false;
         if (pending || cvf_frames() == seen) continue;
-        seen = cvf_frames();                            // a TV frame has started: make the list for the next
-        uint8_t joy, fire, key;
-        cvf_input(&joy, &fire, &key);                   // the controller, as the console read it this frame
-        cvin_frame(&in, joy, fire, key);
-        cvf_input2(&joy, &fire, &key);                  // controller 2, the same way
-        player2_step(joy, fire, key);
-        step();
-        picture();
-        len = 0;
-        cost = 660;                                     // the kernel's own start of a frame (480, and 179 for controller 2)
-        sound();                                        // the whole sound chip, every list
-        diff(BLANK_LIMIT, 23);                          // the blank part: 23 cycles a byte
-        list[len++] = 0;
-        cost += END_T;
-        diff(LIST_LIMIT, 31);                           // while the picture is drawn: 31
-        list[len++] = 0;
-        pending = true;
+        const uint32_t frames = cvf_frames();
+        if (seen && frames - seen > 1) late += frames - seen - 1;
+        seen = frames;
+        if (!running) {
+            make_list();
+            continue;
+        }
+        const uint32_t t0 = time_us_32();
+        controllers();
+        if (pad_home) {
+            pad_home = false;
+            menu_open();
+            make_list();
+            continue;
+        }
+        keys_frame();
+        adam_frame();
+        speech_run(adam_now());
+        pcm_frame(adam_now());
+        make_list();
+        const uint32_t us = time_us_32() - t0;
+        if (us > worst_us) worst_us = us;
+        for (int d = IM_DISK1; d <= IM_TAPE; d++) flush_image(d, 1);
+        if ((frames & 63) == 0) note();
     }
 }

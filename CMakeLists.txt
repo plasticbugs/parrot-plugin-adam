@@ -17,9 +17,22 @@ set(BUILD_EPOCH 1797379200)
 set(CMAKE_C_COMPILER_LAUNCHER ${CMAKE_COMMAND} -E env SOURCE_DATE_EPOCH=${BUILD_EPOCH})
 set(CMAKE_CXX_COMPILER_LAUNCHER ${CMAKE_COMMAND} -E env SOURCE_DATE_EPOCH=${BUILD_EPOCH})
 
-add_executable(adam src/main.c)
-parrotcart_frames(adam CONTROLLER2)   # a whole picture every TV frame: the frame kernel,
-                                  # reading the console's controller 2 too (cvf_input2)
+add_executable(adam src/main.c src/adam.c src/adamnet.c src/keys.c src/page.c src/roms.c src/lists.c src/pcm.c
+               src/speech.c src/sp0256.c
+               ${PARROTCART_DIR}/lib/tms9918/tms.c ${PARROTCART_DIR}/lib/tms9918/mirror.c
+               ${PARROTCART_DIR}/lib/ay2sn/ay2sn.c
+               ${PARROTCART_DIR}/lib/arcade/arclist.c ${PARROTCART_DIR}/lib/arcade/arcdac.c
+               ${PARROTCART_SDK}/sdk/swzip.c)
+# the frame kernel, reading the console's controller 2 too (cvf_input2); the
+# lists run back to back while the speech card talks or a program plays
+# samples through the volumes (src/lists.c)
+# the emulator's hot files: each file's variables from one base address
+# (porting.md, "Memory and the build")
+set_source_files_properties(src/adam.c src/sp0256.c ${PARROTCART_DIR}/lib/tms9918/tms.c
+                            ${PARROTCART_DIR}/lib/tms9918/mirror.c ${PARROTCART_DIR}/lib/ay2sn/ay2sn.c
+                            PROPERTIES COMPILE_OPTIONS "-O3;-fno-data-sections")
+parrotcart_frames(adam CONTROLLER2 BACK_TO_BACK)
+cvfont_use(adam)
 
 # The features (docs/features.md). Each one links its code, sets up the
 # USB port with only what it needs, and puts its flag in the .CVP's USES:
@@ -35,5 +48,8 @@ cvcart_features(adam PADS KEYBOARD PSRAM CARD)
 # The plugin (docs/plugin-rules.md): the ID is yours for good; the version
 # is the release's tag without its v.
 cvcart_plugin(adam ID parrotcart.adam NAME "ADAM" VERSION 0.1.0 BY "Parrot Cart"
-              ICON src/icon.txt README README.md FILE ADAM.CVP
-              HOME /ADAM OPENS .dsk .ddp .col .rom FILE_ICON src/file_icon.txt)
+              ICON src/icon.txt README CART-README.md FILE ADAM.CVP
+              HOME /ADAM NEEDS /BIOS/adam.zip
+              OPENS .dsk .ddp .col .rom USES standalone FILE_ICON src/file_icon.txt)
+set_property(TARGET adam APPEND PROPERTY LINK_DEPENDS
+             ${CMAKE_CURRENT_SOURCE_DIR}/src/icon.txt ${CMAKE_CURRENT_SOURCE_DIR}/src/file_icon.txt)

@@ -293,18 +293,92 @@ b2b_fails() {
 # pattern that starts with ! must not show ('!psg.* F0').
 # card() puts files of yours on a card image too, FILE=/PATH:
 #   card "MS-DOS FAT32:MBRSPUD:fat32" "$out/game.rom=/GAMES/GAME.ROM"
+# The ADAM's ROMs and the games aren't in this repository. ADAM_BIOS is a
+# folder with MAME's adam.zip (and sp0256-al2.bin for the speech card),
+# ADAM_GAMES one with the games below (README.md, "Testing"). Without them
+# those runs are skipped.
+# arun NAME [patterns]: run, with the lib/ files the plugin's CMakeLists.txt builds
+arun() {
+    n=$1; shift
+    run "$n" "$kit/src" --src ../lib/tms9918/tms.c --src ../lib/tms9918/mirror.c --src ../lib/ay2sn/ay2sn.c \
+        --src ../lib/arcade/arclist.c --src ../lib/arcade/arcdac.c "$@"
+}
+adam_bios=${ADAM_BIOS:-}
+adam_games=${ADAM_GAMES:-}
+have_bios() {
+    [ -n "$adam_bios" ] && [ -f "$adam_bios/adam.zip" ] && return 0
+    echo "  (skipped: ADAM_BIOS isn't a folder with adam.zip)"; return 1
+}
+# the card's file FILE copied out to OUT (mtools, or hdiutil on a Mac)
+card_get() (
+    img=$1; file=$2; to=$3
+    if command -v mcopy >/dev/null 2>&1; then
+        mcopy -o -i "$img@@$(part_offset "$img")" "::$file" "$to"
+    else
+        mnt=$out/mnt; mkdir -p "$mnt"
+        hdiutil attach -quiet -readonly -mountpoint "$mnt" "$img" && cp "$mnt$file" "$to"; detach "$mnt"
+    fi
+)
+
 if wanted adam; then
-    PC_END=3000 PC_SCRIPT="500:joy=up+fire 900:joy= 1200:key=5 1500:key= 2000:joy=fire2 2300:joy= 2400:joy2=left+fire 2600:joy2= 2700:key2=3 2900:key2=" \
-        run adam "$kit/src" 'back to the menu'
+    # no card: the plugin says so, and RESET still goes back to the menu
+    PC_END=3000 arun adam 'back to the menu'
 fi
-if wanted adam-usb; then
-    PC_END=4000 PC_SCRIPT="2000:pad=south+l 2100:lstick=1500,-900 2200:rstick=-2048,2047 2400:pad=east+up 2600:keydown=0B 2650:keyup=0B 2700:mods=02 2750:keydown=1E 2800:keyup=1E 2850:mods=0 2900:keydown=0C 2950:keyup=0C 3000:keydown=2A 3050:keyup=2A 3800:snap=usb" \
-        run adam-usb "$kit/src" 'usb: the port is a host' 'back to the menu'
+if wanted adam-menu; then
+    echo adam-menu
+    if have_bios; then
+        card "MS-DOS FAT32:MBRSPUD:adam" "$adam_bios/adam.zip=/BIOS/adam.zip" /ADAM
+        # no file: SmartWriter. Typing, the plugin's menu (F10, on Back to
+        # the ADAM), up to Keys and its page, up to Timing (a real ADAM's), a pad
+        PC_CARD=$out/card-adam.cdr PC_NEED0=/BIOS/adam.zip PC_END=15000 \
+        PC_SCRIPT="6000:type=Hello\sADAM 8000:snap=smartwriter 9000:keydown=43 9100:keyup=43 10000:snap=menu 10500:keydown=52 10600:keyup=52 11300:keydown=28 11400:keyup=28 12000:snap=keys 12500:keydown=29 12550:keyup=29 12700:keydown=52 12750:keyup=52 12900:keydown=28 12950:keyup=28 13200:snap=timing 13400:keydown=29 13450:keyup=29 13700:pad=south 14000:pad=off" \
+            arun adam-menu 'back to the menu' 'note "ADAM 0 late'
+    fi
 fi
-if wanted adam-open; then
-    card "MS-DOS FAT32:MBRSPUD:fat32"
-    PC_CARD=$out/card-fat32.cdr PC_OPEN="/A first file.txt" PC_END=2500 \
-        run adam-open "$kit/src" 'back to the menu'
+if wanted adam-write; then
+    echo adam-write
+    if have_bios; then
+        # a disk whose boot block writes itself to block 5: block 5 of the
+        # file on the card is block 0 afterwards
+        python3 -I "$kit/test/adam/mkwritetest.py" "$out/writetest.dsk"
+        card "MS-DOS FAT32:MBRSPUD:adamw" "$adam_bios/adam.zip=/BIOS/adam.zip" "$out/writetest.dsk=/ADAM/writetest.dsk"
+        PC_CARD=$out/card-adamw.cdr PC_OPEN=/ADAM/writetest.dsk PC_NEED0=/BIOS/adam.zip PC_END=12000 \
+            arun adam-write 'back to the menu'
+        if card_get "$out/card-adamw.cdr" /ADAM/writetest.dsk "$out/adam-write/after.dsk" &&
+           python3 -I -c 'import sys
+d = open(sys.argv[1], "rb").read()
+blk = lambda b: b"".join(d[(b // 4 * 8 + s) * 512:(b // 4 * 8 + s) * 512 + 512] for s in ((0, 2, 4, 6)[b % 4], (5, 7, 1, 3)[b % 4]))
+sys.exit(blk(5) != blk(0))' "$out/adam-write/after.dsk"; then
+            echo "  the disk's block 5 on the card is its block 0: written back"
+        else echo "  FAIL: the disk on the card wasn't written"; status=1; fi
+    fi
+fi
+if wanted adam-games; then
+    echo adam-games
+    if have_bios && { [ -n "$adam_games" ] || { echo "  (skipped: no ADAM_GAMES)"; false; }; }; then
+        al2=; [ -f "$adam_bios/sp0256-al2.bin" ] && al2="$adam_bios/sp0256-al2.bin=/BIOS/sp0256-al2.bin"
+        g() { ls "$adam_games"/*"$1"* 2>/dev/null | head -1; }
+        card "MS-DOS FAT32:MBRSPUD:adamg" "$adam_bios/adam.zip=/BIOS/adam.zip" ${al2:+"$al2"} \
+            "$(g 2010)=/ADAM/2010.dsk" "$(g 'Alien 8')=/ADAM/Alien 8.dsk" "$(g 'Beyond Trek')=/ADAM/Beyond Trek.dsk" \
+            "$(g hhgttg_adam)=/ADAM/hhgttg.col"
+        c=$out/card-adamg.cdr
+        # 2010: the intro read with SmartKey VI, LOOK typed, then SmartKey I
+        PC_CARD=$c PC_OPEN=/ADAM/2010.dsk PC_NEED0=/BIOS/adam.zip PC_END=84000 \
+        PC_SCRIPT="30000:snap=title 63000:keydown=3F 63100:keyup=3F 68000:keydown=3F 68100:keyup=3F 73000:type=LOOK\r 76000:snap=look 77000:keydown=3A 77100:keyup=3A 82000:snap=examine" \
+            arun adam-2010 'back to the menu' 'note "ADAM 0 late'
+        # Alien 8: fire picks the joystick, * starts, then it's played (the Super Game Module's sound)
+        PC_CARD=$c PC_OPEN="/ADAM/Alien 8.dsk" PC_NEED0=/BIOS/adam.zip PC_END=46000 \
+        PC_SCRIPT="18000:snap=menu 20000:joy=fire 20300:joy= 23000:key=* 23300:key= 27000:snap=start 28000:joy=left 31000:joy= 32000:joy=up 35000:joy= 36000:joy=right 39000:joy=fire 40000:joy= 42000:snap=play" \
+            arun adam-alien8 'back to the menu' 'note "ADAM 0 late'
+        # Beyond Trek: its intro, spoken with the speech card (lists back to back) when sp0256-al2.bin is there
+        PC_CARD=$c PC_OPEN="/ADAM/Beyond Trek.dsk" PC_NEED0=/BIOS/adam.zip PC_END=50000 \
+        PC_SCRIPT="20000:snap=title 45000:snap=intro" \
+            arun adam-btrek 'back to the menu' 'note "ADAM 0 late' ${al2:+'lists back to back'}
+        # The Hitchhiker's Guide (a 4 MB MegaCart): typed commands, and a Guide entry's film
+        PC_CARD=$c PC_OPEN=/ADAM/hhgttg.col PC_NEED0=/BIOS/adam.zip PC_END=60000 \
+        PC_SCRIPT="32000:type=TURN\sON\sLIGHT\r 37000:snap=light 38000:type=GUIDE\sTOWEL\r 43000:snap=guide 58000:snap=after" \
+            arun adam-hhg 'back to the menu' 'note "ADAM 0 late'
+    fi
 fi
 # ---- the examples ----
 # (left out with examples/: tools/new-plugin.py --examples keeps them)
