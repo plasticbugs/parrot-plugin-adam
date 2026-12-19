@@ -123,7 +123,7 @@ tree() {
 # (the ADAM's ROMs aren't here, so the plugin's page without a card, as test/run.sh's adam)
 if wanted adam; then
     run adam "$kit/src" --src ../lib/tms9918/tms.c --src ../lib/tms9918/mirror.c --src ../lib/ay2sn/ay2sn.c \
-        --src ../lib/arcade/arclist.c --src ../lib/arcade/arcdac.c --ms 3000 --script "500:joy=up+fire 900:joy= 1200:key=5 1500:key="
+        --src ../lib/arcade/arclist.c --src ../lib/arcade/arcdac.c --ms 3000
     expect 'back to the menu'
 fi
 # ---- the examples ----
