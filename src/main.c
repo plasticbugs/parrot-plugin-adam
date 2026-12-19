@@ -89,16 +89,24 @@ static void __attribute__((format(printf, 2, 3))) say(int hi, const char *fmt, .
 }
 
 // the ADAM's video chip to the PSRAM, the page in its place
+static bool vdp_saved;              // page_show put the ADAM's video chip in the PSRAM
+
 static void page_show(void) {
     if (page_on) return;
     memcpy(PS(PS_SAVE), &adam.vdp, sizeof adam.vdp);
+    vdp_saved = true;
     page_init(&adam.vdp);
     page_on = true;
 }
 
+// At the start nothing was saved (adam_init() has put the ADAM's chip in
+// the page's place), and the PSRAM still holds what was there before: the
+// menu's listing, another plugin's data. Copied in, that took the chip's
+// beam function too, a jump to nowhere at the first sprite write.
 static void page_hide(void) {
     if (!page_on) return;
-    memcpy(&adam.vdp, PS(PS_SAVE), sizeof adam.vdp);
+    if (vdp_saved) memcpy(&adam.vdp, PS(PS_SAVE), sizeof adam.vdp);
+    vdp_saved = false;
     memset(adam.vdp.dirty, 0xFF, sizeof adam.vdp.dirty);   // the console has the page: all of it again
     adam.vdp.spr_stale = true;
     page_on = false;

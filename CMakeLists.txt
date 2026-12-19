@@ -47,7 +47,7 @@ cvcart_features(adam PADS KEYBOARD PSRAM CARD)
 
 # The plugin (docs/plugin-rules.md): the ID is yours for good; the version
 # is the release's tag without its v.
-cvcart_plugin(adam ID parrotcart.adam NAME "ADAM" VERSION 0.1.0 BY "Parrot Cart"
+cvcart_plugin(adam ID parrotcart.adam NAME "ADAM" VERSION 0.1.1 BY "Parrot Cart"
               ICON src/icon.txt README CART-README.md FILE ADAM.CVP
               HOME /ADAM NEEDS /BIOS/adam.zip
               OPENS .dsk .ddp .col .rom USES standalone FILE_ICON src/file_icon.txt)
