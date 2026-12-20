@@ -17,7 +17,8 @@
 //
 // (each one command). -DBENCH_CART: the game is a cartridge (at 0x11000000,
 // its size in BENCH_CART_SIZE, 4 MB by default), started with the
-// cartridge's reset. KEYS.txt: lines "LIST TEXT", the text typed from that
+// cartridge's reset. -DBENCH_WAITS: the menu's Timing at a real ADAM's
+// (adam.m1_wait). KEYS.txt: lines "LIST TEXT", the text typed from that
 // list, a key every 4 lists (\r a RETURN, \xNN an ADAM code).
 #include <stdint.h>
 #include <string.h>
@@ -134,6 +135,9 @@ int main(void) {
     adam.eos = eos;
     adam.sgm = true;
     adam.ctrl[0] = adam.ctrl[1] = true;
+#ifdef BENCH_WAITS
+    adam.m1_wait = 1;
+#endif
     adamnet_init();
 #ifdef BENCH_CART
     adam_cart_set(PS(PS_CART), BENCH_CART_SIZE);
