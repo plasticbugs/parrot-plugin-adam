@@ -61,6 +61,18 @@ static void fill_video(void *ctx, arc_list_t *l, uint32_t until) {
     }
 }
 
+// A list with no samples while they play (the registers go in it): the
+// DAC held at its middle, where a sample of 0 puts it, as a plain list's
+// sound bytes. Silence would be a step down and up again, a pop.
+static int dac_hold(uint8_t *psg) {
+    if (!dac.on) return arc_dac_silence(&dac, psg);     // not started: it comes up with the samples
+    static const int16_t zero = 0;
+    const arc_pcm_t *p = arc_dac_samples(&dac, &zero, 1);
+    memcpy(psg, p->s[ARC_PCM_N - 1], p->ns);
+    memcpy(psg + p->ns, p->more, p->nmore);
+    return p->ns + p->nmore;
+}
+
 size_t lists_make(uint8_t *list, bool adam_on) {
     uint8_t psg[AY2SN_OUT_MAX];
     int n;
@@ -91,6 +103,15 @@ size_t lists_make(uint8_t *list, bool adam_on) {
         int16_t s[ARC_PCM_N];
         if (speech_busy()) speech_take(s, ARC_PCM_N, ARC_PCM_RATE_Q8);
         if (pcm_busy()) pcm_take(s, ARC_PCM_N);
+        n = dac_hold(psg);
+        if (b2b) {                  // the short list that ends the run (below), the DAC held
+            b2b = false;
+            arc_list_t l;
+            arc_list_b2b(&l, list);
+            arc_list_psg(&l, psg, n);
+            return arc_list_end(&l);
+        }
+        return mirror_frame(&mirror, &adam.vdp, psg, n, list);
     }
     if (b2b) {
         // after samples, a short list with nothing in the blank: the next
