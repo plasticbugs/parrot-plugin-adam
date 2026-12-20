@@ -33,9 +33,9 @@ void lists_reset_sound(void) { ay2sn_reset(&snd); }
 // Between a list's samples: the video RAM bytes the console hasn't got
 // yet, then (to fill the time) bytes it has, sent again. The blocks to look
 // at are the mirror's pending ones, with the ones the ADAM wrote since added
-// (lists_make), so the mirror goes on from here when the samples stop. The
-// registers wait till then: a list with samples has no blank part, and a
-// register can only be written in one.
+// (lists_make), so the mirror goes on from here when the samples stop. A
+// list with samples has no blank part, and a register can only be written
+// in one, so the registers go in the mirror's own lists (lists_make).
 static void fill_video(void *ctx, arc_list_t *l, uint32_t until) {
     (void)ctx;
     while (l->t + ARC_RUN_T + ARC_BYTE_T <= until) {
@@ -64,7 +64,12 @@ static void fill_video(void *ctx, arc_list_t *l, uint32_t until) {
 size_t lists_make(uint8_t *list, bool adam_on) {
     uint8_t psg[AY2SN_OUT_MAX];
     int n;
-    if (adam_on && (speech_busy() || pcm_busy())) {
+    // Samples, but not while the console's registers aren't the ADAM's:
+    // then the mirror's lists send them (and catch the picture up while the
+    // console's screen is held off for it), and the samples wait a list or
+    // two. A program that plays samples all the time (a video through the
+    // volumes) otherwise never had its screen turned on.
+    if (adam_on && (speech_busy() || pcm_busy()) && !mirror_regs_differ(&mirror, &adam.vdp)) {
         int16_t s[ARC_PCM_N];
         if (speech_busy()) speech_take(s, ARC_PCM_N, ARC_PCM_RATE_Q8);
         else memset(s, 0, sizeof s);
