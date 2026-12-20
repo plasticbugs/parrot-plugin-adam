@@ -66,10 +66,11 @@ size_t lists_make(uint8_t *list, bool adam_on) {
     int n;
     // Samples, but not while the console's registers aren't the ADAM's:
     // then the mirror's lists send them (and catch the picture up while the
-    // console's screen is held off for it), and the samples wait a list or
-    // two. A program that plays samples all the time (a video through the
-    // volumes) otherwise never had its screen turned on.
-    if (adam_on && (speech_busy() || pcm_busy()) && !mirror_regs_differ(&mirror, &adam.vdp)) {
+    // console's screen is held off for it), and the samples of those lists
+    // go unplayed. A program that plays samples all the time (a video
+    // through the volumes) otherwise never had its screen turned on.
+    const bool samples = adam_on && (speech_busy() || pcm_busy());
+    if (samples && !mirror_regs_differ(&mirror, &adam.vdp)) {
         int16_t s[ARC_PCM_N];
         if (speech_busy()) speech_take(s, ARC_PCM_N, ARC_PCM_RATE_Q8);
         else memset(s, 0, sizeof s);
@@ -83,6 +84,13 @@ size_t lists_make(uint8_t *list, bool adam_on) {
             mirror.sat_on = false;
         }
         return arc_pcm_list(list, arc_dac_samples(&dac, s, ARC_PCM_N), fill_video, NULL);
+    }
+    if (samples) {
+        // This list's samples aren't played: they go, so the sound stays
+        // with the picture (kept, they'd come a list late from now on)
+        int16_t s[ARC_PCM_N];
+        if (speech_busy()) speech_take(s, ARC_PCM_N, ARC_PCM_RATE_Q8);
+        if (pcm_busy()) pcm_take(s, ARC_PCM_N);
     }
     if (b2b) {
         // after samples, a short list with nothing in the blank: the next
