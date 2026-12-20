@@ -13,11 +13,17 @@
 #include "speech.h"
 #include "tms9918/mirror.h"
 
+#ifndef LISTS_REFRESH_BYTES
+#define LISTS_REFRESH_BYTES 64      // video RAM sent again in each list with samples: all 16K in 256 lists
+#endif
+
 static mirror_t mirror;
 static ay2sn_t snd;
 static arc_dac_t dac;
 static bool b2b;                    // the last list had samples, back to back
-static uint32_t fill_at;
+static uint32_t fill_at;            // where the fill looks next
+static uint32_t refresh_at;         // where the next bytes sent again start
+static uint32_t refresh_left;       // of this list's LISTS_REFRESH_BYTES
 
 void lists_init(void) {
     mirror_reset(&mirror);
@@ -25,39 +31,53 @@ void lists_init(void) {
     ay2sn_reset(&snd);
     arc_dac_init(&dac);
     b2b = false;
-    fill_at = 0;
+    fill_at = refresh_at = 0;
 }
 
 void lists_reset_sound(void) { ay2sn_reset(&snd); }
 
-// Between a list's samples: the video RAM bytes the console hasn't got
-// yet, then (to fill the time) bytes it has, sent again. The blocks to look
-// at are the mirror's pending ones, with the ones the ADAM wrote since added
-// (lists_make), so the mirror goes on from here when the samples stop. A
-// list with samples has no blank part, and a register can only be written
-// in one, so the registers go in the mirror's own lists (lists_make).
+// Between a list's samples: first a few bytes of video RAM sent again, in
+// turn, whatever else is going (a byte the console read wrong off the
+// cart's bus is put right within about 4 seconds: while samples play the
+// picture's changes can take all of every list, and the mirror's own lists,
+// which send bytes again with the room they have left, don't come); then
+// the video RAM bytes the console hasn't got yet; then (to fill the time)
+// bytes it has, sent again. The blocks to look at are the mirror's pending
+// ones, with the ones the ADAM wrote since added (lists_make), so the
+// mirror goes on from here when the samples stop. A list with samples has
+// no blank part, and a register can only be written in one, so the
+// registers go in the mirror's own lists (lists_make).
 static void fill_video(void *ctx, arc_list_t *l, uint32_t until) {
     (void)ctx;
     while (l->t + ARC_RUN_T + ARC_BYTE_T <= until) {
         uint32_t n = (until - l->t - ARC_RUN_T) / ARC_BYTE_T;
         if (n > 255) n = 255;
-        uint32_t a = fill_at;
-        for (uint32_t k = 0; k < 256; k++) {        // the next pending block that differs
-            const uint32_t blk = ((fill_at >> 6) + k) & 255;
-            if (!(mirror.pending[blk >> 5] >> (blk & 31) & 1)) continue;
-            uint32_t x = blk << 6;
-            const uint32_t end = x + 64;
-            while (x < end && mirror.vram[x] == adam.vdp.vram[x]) x++;
-            if (x < end) {
-                a = x;
-                break;
+        uint32_t a;
+        if (refresh_left) {
+            a = refresh_at;
+            if (n > refresh_left) n = refresh_left;
+            if (a + n > 0x4000) n = 0x4000 - a;
+            refresh_left -= n;
+            refresh_at = (a + n) & 0x3FFF;
+        } else {
+            a = fill_at;
+            for (uint32_t k = 0; k < 256; k++) {    // the next pending block that differs
+                const uint32_t blk = ((fill_at >> 6) + k) & 255;
+                if (!(mirror.pending[blk >> 5] >> (blk & 31) & 1)) continue;
+                uint32_t x = blk << 6;
+                const uint32_t end = x + 64;
+                while (x < end && mirror.vram[x] == adam.vdp.vram[x]) x++;
+                if (x < end) {
+                    a = x;
+                    break;
+                }
+                mirror.pending[blk >> 5] &= ~(1u << (blk & 31));
             }
-            mirror.pending[blk >> 5] &= ~(1u << (blk & 31));
+            if (a + n > 0x4000) n = 0x4000 - a;
+            fill_at = (a + n) & 0x3FFF;
         }
-        if (a + n > 0x4000) n = 0x4000 - a;
         arc_list_run_bytes(l, (uint16_t)a, adam.vdp.vram + a, (int)n);
         memcpy(mirror.vram + a, adam.vdp.vram + a, n);
-        fill_at = (a + n) & 0x3FFF;
     }
 }
 
@@ -95,6 +115,7 @@ size_t lists_make(uint8_t *list, bool adam_on) {
             mirror.pending[mirror.sat_base >> 11] |= 3u << (mirror.sat_base >> 6 & 31);
             mirror.sat_on = false;
         }
+        refresh_left = LISTS_REFRESH_BYTES;
         return arc_pcm_list(list, arc_dac_samples(&dac, s, ARC_PCM_N), fill_video, NULL);
     }
     if (samples) {
