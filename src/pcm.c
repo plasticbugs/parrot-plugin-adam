@@ -19,10 +19,16 @@
 #define BUSY_WRITES 60              // volume writes in a frame: samples, not tones
 #define BUSY_FRAMES 20              // frames samples go on after the last such frame
 #define RING 1024u
-// the level (0 to 3 x 4096) to the samples, x 256: as loud on the console
-// as the ADAM's own (the 4 MB Hitchhiker's Guide's opening film: -38.0 dBFS
-// rms in MAME's adam, and about that from the console's lists in MAME)
-#define GAIN_Q8 256
+// the level (0 to 3 x 4096) to the samples, x 256. The 4 MB Hitchhiker's
+// Guide's films play through the Super Game Module's AY here, as on an ADAM
+// with one: -15.5 dBFS rms in MAME's ColecoVision with the SGM. (MAME's adam
+// has no SGM, so there they go through the SN76489, at -38 dBFS: x 1 matched
+// that, 15 dB under an ordinary cartridge.) x 4 brings them to -26 dBFS from
+// the console's lists in MAME, as loud as the DAC plays them cleanly: its
+// knee takes 2% of the music's samples and 5% of the speech's.
+#ifndef GAIN_Q8
+#define GAIN_Q8 1024
+#endif
 
 // the voices' levels, x 4096 (MAME's SN76489: 2 dB a step; the AY's table)
 static const uint16_t sn_level[16] = {4096, 3254, 2584, 2053, 1631, 1295, 1029, 817,
