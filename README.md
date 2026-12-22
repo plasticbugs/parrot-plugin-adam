@@ -69,7 +69,7 @@ That makes `build/ADAM.CVP`. It goes in `/PLUGINS/SYSTEMS` on the card.
 - `src/keys.c`: a USB keyboard as the ADAM's, with its codes, repeat and diagonals
 - `src/speech.c` and `src/sp0256.c`: the ADAM Speech Synthesizer card, an SP0256A-AL2 on ports $43 to $45. While it talks, the lists run back to back with its samples.
 - `src/pcm.c`: sound a program plays by writing the volumes thousands of times a second, as the 4 MB Hitchhiker's Guide's films do. It's made into samples, and the lists run back to back with them.
-- `src/lists.c`: each frame's list, the ADAM's video and sound on the console's own chips
+- `src/lists.c`: each frame's list, the ADAM's video and sound on the console's chips
 - `src/main.c`: the card, the files, the menu and the controllers
 
 ## Testing
